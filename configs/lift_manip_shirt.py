@@ -6,7 +6,13 @@ from envs.lift2_short_shirt import LiftShortShirt
 
 
 class LiftManipShortShirt:
-    def __init__(self):
+    def __init__(
+        self,
+        cloth_usd_path=None,
+        cloth_mesh_prim_path=None,
+        env_overrides=None,
+        physics_params=None,
+    ):
         self.task_name = "lift_manip_shirt"
 
         # Interactive teleoperation with OpenGL Viewer GUI
@@ -21,7 +27,13 @@ class LiftManipShortShirt:
         )
 
         # Short-shirt environment
-        self.env = LiftShortShirt(self.randomizer)
+        self.env = LiftShortShirt(
+            self.randomizer,
+            cloth_usd_path=cloth_usd_path,
+            cloth_mesh_prim_path=cloth_mesh_prim_path or "/root/Mesh",
+            env_overrides=env_overrides or None,
+            physics_params=physics_params or None,
+        )
 
         # Dual-arm recorder for teleoperation data
         self.recorder = DualArmRecorder(self.task_name, self.env.robot_joint_q_cnt)

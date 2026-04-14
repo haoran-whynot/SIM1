@@ -37,8 +37,8 @@ left_gripper_joint_names = {"left_joint17", "left_joint18"}
 right_ee_body_names = {"right_link26"}
 right_gripper_joint_names = {"right_joint27", "right_joint28"}
 
-_ACONE_URDF_PATH = get_acone_urdf_path()
-_CLOTH_USDC_PATH = get_cloth_usdc_path()
+_DEFAULT_ACONE_URDF_PATH = get_acone_urdf_path()
+_DEFAULT_CLOTH_USDC_PATH = get_cloth_usdc_path()
 
 
 def load_json(config_file):
@@ -91,21 +91,108 @@ class LiftShortShirt:
     CLOTH_ROTATION_ANGLE = np.pi * 0.5
     CLOTH_DENSITY = 2
     CLOTH_SCALE = 0.001
+    CLOTH_PANEL_AXES = "xy"
 
-    def __init__(self, randomizer, physics_json=None,cloth_pos_rot=None):
-        self._env = newton.ModelBuilder()
+    def __init__(
+        self,
+        randomizer,
+        physics_json=None,
+        cloth_pos_rot=None,
+        physics_params=None,
+        robot_urdf_path=None,
+        cloth_usd_path=None,
+        cloth_mesh_prim_path="/root/Mesh",
+        env_overrides=None,
+        cloth_solver_backend="vbd",
+        style3d_panel_axes=None,
+    ):
+        self.cloth_solver_backend = str(cloth_solver_backend).lower()
+        if self.cloth_solver_backend == "style3d":
+            self._env = newton.Style3DModelBuilder()
+        else:
+            self._env = newton.ModelBuilder()
         self.randomizer = randomizer
         self.cloth_pos_rot = cloth_pos_rot  # shape (6,) or None
+        self.robot_urdf_path = self._resolve_asset_path(robot_urdf_path, _DEFAULT_ACONE_URDF_PATH)
+        self.cloth_usd_path = self._resolve_asset_path(cloth_usd_path, _DEFAULT_CLOTH_USDC_PATH)
+        self.cloth_mesh_prim_path = cloth_mesh_prim_path
+        self.style3d_panel_axes = (style3d_panel_axes or self.CLOTH_PANEL_AXES).lower()
+
+        self._apply_env_overrides(env_overrides)
 
         # Sample table height offset BEFORE creating environment
         self.table_z_offset = self._sample_table_height_offset()
 
-        config_params = None
+        merged_physics_params = {}
         if physics_json:
-            config_params = load_json(physics_json)
-        self._set_physical_parameters(config_params)
+            merged_physics_params.update(load_json(physics_json))
+        if physics_params:
+            merged_physics_params.update(physics_params)
+
+        self._set_physical_parameters(merged_physics_params or None)
         self._create_env()
         self._configure_joint_controllers()
+
+    def _resolve_asset_path(self, override_path, default_path):
+        path = default_path if override_path is None else override_path
+        if not os.path.isabs(path):
+            path = os.path.normpath(os.path.join(_REPO_ROOT, path))
+        return path
+
+    def _apply_env_overrides(self, env_overrides):
+        if not env_overrides:
+            return
+
+        print("Applying environment overrides:")
+        for key, value in env_overrides.items():
+            setattr(self, key, value)
+            print(f"  {key}: {value}")
+
+    def _project_panel_vertices(self, mesh_points):
+        if self.style3d_panel_axes == "xy":
+            return [wp.vec2(float(v[0]), float(v[1])) for v in mesh_points]
+        if self.style3d_panel_axes == "xz":
+            return [wp.vec2(float(v[0]), float(v[2])) for v in mesh_points]
+        if self.style3d_panel_axes == "yz":
+            return [wp.vec2(float(v[1]), float(v[2])) for v in mesh_points]
+        raise ValueError(
+            f"Unsupported style3d_panel_axes='{self.style3d_panel_axes}', expected one of: xy, xz, yz"
+        )
+
+    def _resolve_cloth_mesh_prim(self, usd_stage):
+        prim = usd_stage.GetPrimAtPath(self.cloth_mesh_prim_path)
+        if not prim or not prim.IsValid():
+            raise ValueError(
+                f"Invalid cloth mesh prim path '{self.cloth_mesh_prim_path}' in asset: {self.cloth_usd_path}"
+            )
+
+        if prim.IsA(UsdGeom.Mesh):
+            return prim
+
+        mesh_prims = [child for child in Usd.PrimRange(prim) if child.IsA(UsdGeom.Mesh)]
+        if len(mesh_prims) == 1:
+            resolved = mesh_prims[0]
+            print(
+                "[ENV] Cloth prim path resolved from "
+                f"{self.cloth_mesh_prim_path} to mesh {resolved.GetPath()}"
+            )
+            self.cloth_mesh_prim_path = str(resolved.GetPath())
+            return resolved
+
+        prim_type = prim.GetTypeName() or prim.GetPrimTypeInfo().GetTypeName() or "Unknown"
+        if not mesh_prims:
+            raise ValueError(
+                "Cloth prim path does not point to a Mesh and contains no Mesh descendants: "
+                f"'{self.cloth_mesh_prim_path}' (type={prim_type})"
+            )
+
+        mesh_paths = ", ".join(str(p.GetPath()) for p in mesh_prims[:5])
+        if len(mesh_prims) > 5:
+            mesh_paths += ", ..."
+        raise ValueError(
+            "Cloth prim path is ambiguous: expected a Mesh or a parent with exactly one Mesh descendant. "
+            f"Got {len(mesh_prims)} Mesh descendants under '{self.cloth_mesh_prim_path}': {mesh_paths}"
+        )
 
     def _sample_table_height_offset(self):
         """Sample random offset for table height within allowed range."""
@@ -147,8 +234,9 @@ class LiftShortShirt:
 
     def _create_env(self):
         # Add robot
+        print(f"[ENV] Robot asset: {self.robot_urdf_path}")
         self._env.add_urdf(
-            _ACONE_URDF_PATH,
+            self.robot_urdf_path,
             floating=False,
             enable_self_collisions=False,
             xform=wp.transform(p=wp.vec3(0.0, 0.0, self.ROBOT_BASE_HEIGHT))
@@ -186,13 +274,35 @@ class LiftShortShirt:
             self._env.shape_material_ka[i] = 0.002
             self._env.shape_is_solid[i] = True
 
-        
-        usd_stage = Usd.Stage.Open(_CLOTH_USDC_PATH)
-        usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/Mesh"))
+        print(f"[ENV] Cloth asset: {self.cloth_usd_path}")
+        print(f"[ENV] Cloth mesh prim: {self.cloth_mesh_prim_path}")
+        usd_stage = Usd.Stage.Open(self.cloth_usd_path)
+        if usd_stage is None:
+            raise FileNotFoundError(f"Failed to open cloth USD asset: {self.cloth_usd_path}")
 
-        
-        mesh_points = np.array(usd_geom.GetPointsAttr().Get())
-        mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
+        mesh_prim = self._resolve_cloth_mesh_prim(usd_stage)
+        usd_geom = UsdGeom.Mesh(mesh_prim)
+
+        mesh_points_raw = usd_geom.GetPointsAttr().Get()
+        mesh_indices_raw = usd_geom.GetFaceVertexIndicesAttr().Get()
+        mesh_counts_raw = usd_geom.GetFaceVertexCountsAttr().Get()
+        if mesh_points_raw is None or mesh_indices_raw is None or mesh_counts_raw is None:
+            raise ValueError(
+                "Cloth mesh is missing geometry data. "
+                f"Resolved mesh prim: '{mesh_prim.GetPath()}', "
+                f"points={mesh_points_raw is not None}, "
+                f"faceVertexIndices={mesh_indices_raw is not None}, "
+                f"faceVertexCounts={mesh_counts_raw is not None}"
+            )
+
+        mesh_points = np.array(mesh_points_raw)
+        mesh_indices = np.array(mesh_indices_raw)
+        mesh_counts = np.array(mesh_counts_raw)
+        if mesh_counts.size > 0 and not np.all(mesh_counts == 3):
+            raise ValueError(
+                "LiftShortShirt only supports triangle cloth meshes. "
+                f"Found face vertex counts: {np.unique(mesh_counts).tolist()}"
+            )
         print("=== Cloth Information ===")
         print(f"vertices={mesh_points.shape}, faces={mesh_indices.shape}")
         
@@ -243,21 +353,43 @@ class LiftShortShirt:
         print(f"[INFO] Rotation norm: {np.linalg.norm(rot_final_np):.6f}")
 
         vertices = [wp.vec3(v) for v in mesh_points]
-        self._env.add_cloth_mesh(
-            vertices=vertices,
-            indices=mesh_indices,
-            rot=rot_final,
-            pos=pos_final,
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            density=self.CLOTH_DENSITY,
-            scale=self.CLOTH_SCALE,
-            tri_ke=self.tri_ke,
-            tri_ka=self.tri_ka,
-            tri_kd=self.tri_kd,
-            edge_ke=self.bending_ke,
-            edge_kd=self.bending_kd,
-            particle_radius=self.cloth_particle_radius,
-        )
+        if self.cloth_solver_backend == "style3d":
+            tri_aniso_ke = wp.vec3(float(self.tri_ke), float(self.tri_ke), float(self.tri_ke))
+            edge_aniso_ke = wp.vec3(float(self.bending_ke), float(self.bending_ke), float(self.bending_ke))
+            panel_verts = self._project_panel_vertices(mesh_points)
+            self._env.add_aniso_cloth_mesh(
+                vertices=vertices,
+                indices=mesh_indices.tolist(),
+                panel_verts=panel_verts,
+                panel_indices=mesh_indices.tolist(),
+                rot=rot_final,
+                pos=pos_final,
+                vel=wp.vec3(0.0, 0.0, 0.0),
+                density=self.CLOTH_DENSITY,
+                scale=self.CLOTH_SCALE,
+                tri_aniso_ke=tri_aniso_ke,
+                edge_aniso_ke=edge_aniso_ke,
+                tri_ka=self.tri_ka,
+                tri_kd=self.tri_kd,
+                edge_kd=self.bending_kd,
+                particle_radius=self.cloth_particle_radius,
+            )
+        else:
+            self._env.add_cloth_mesh(
+                vertices=vertices,
+                indices=mesh_indices,
+                rot=rot_final,
+                pos=pos_final,
+                vel=wp.vec3(0.0, 0.0, 0.0),
+                density=self.CLOTH_DENSITY,
+                scale=self.CLOTH_SCALE,
+                tri_ke=self.tri_ke,
+                tri_ka=self.tri_ka,
+                tri_kd=self.tri_kd,
+                edge_ke=self.bending_ke,
+                edge_kd=self.bending_kd,
+                particle_radius=self.cloth_particle_radius,
+            )
 
         self._env.color()
         self._env.add_ground_plane()

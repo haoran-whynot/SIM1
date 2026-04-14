@@ -1,4 +1,5 @@
 import argparse
+import ast
 import os
 import sys
 
@@ -7,7 +8,36 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+_NEWTON_ROOT = os.path.join(_PROJECT_ROOT, "newton")
+if _NEWTON_ROOT not in sys.path:
+    sys.path.insert(0, _NEWTON_ROOT)
+
 from configs import load_task_from_name
+
+
+def parse_scalar(value_text):
+    lowered = value_text.strip().lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    if lowered in {"none", "null"}:
+        return None
+    try:
+        return ast.literal_eval(value_text)
+    except (SyntaxError, ValueError):
+        return value_text
+
+
+def parse_overrides(entries):
+    overrides = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise ValueError(f"Override must be KEY=VALUE, got: {entry}")
+        key, raw_value = entry.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Override key is empty: {entry}")
+        overrides[key] = parse_scalar(raw_value.strip())
+    return overrides
 
 
 def run_task(task):
@@ -96,12 +126,47 @@ def parse_args():
         help="HTTP static file server port (default 8080)",
     )
     parser.add_argument("--task", default="lift_manip_shirt", help="Task name (default lift_manip_shirt)")
+    parser.add_argument("--cloth-usd", type=str, default=None, help="Override cloth USD/USDC path")
+    parser.add_argument("--cloth-prim-path", type=str, default=None, help="Override cloth mesh prim path inside cloth USD")
+    parser.add_argument(
+        "--env-override",
+        action="append",
+        default=[],
+        help="Override env attribute, e.g. --env-override CLOTH_SCALE=1.0",
+    )
+    parser.add_argument(
+        "--physics-override",
+        action="append",
+        default=[],
+        help="Override env physics parameter, e.g. --physics-override cloth_particle_radius=0.004",
+    )
+    parser.add_argument(
+        "--print-substep-speed",
+        action="store_true",
+        help="Print live physics substep timing in the terminal during teleoperation",
+    )
+    parser.add_argument(
+        "--substep-speed-interval",
+        type=float,
+        default=0.5,
+        help="Seconds between live substep speed updates (default 0.5)",
+    )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    task = load_task_from_name(args.task)
+    env_overrides = parse_overrides(args.env_override)
+    physics_params = parse_overrides(args.physics_override)
+    task = load_task_from_name(
+        args.task,
+        cloth_usd_path=args.cloth_usd,
+        cloth_mesh_prim_path=args.cloth_prim_path,
+        env_overrides=env_overrides,
+        physics_params=physics_params,
+    )
+    task.print_substep_speed = bool(args.print_substep_speed)
+    task.substep_speed_interval = max(float(args.substep_speed_interval), 0.05)
 
     if args.stream:
         run_task_stream(task, args.host, args.ws_port, args.http_port)

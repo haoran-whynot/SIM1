@@ -1,9 +1,12 @@
 import time
+import sys
 
 import warp as wp
 import newton
 import numpy as np
 import newton.ik as ik
+from newton._src.solvers.vbd.solver_vbd import SolverVBD as SolverVBDClassic
+from newton._src.solvers.vbd.solver_vbd_avbd import SolverVBD as SolverVBDAVBD
 
 from components.function.warp_kernel import update_control_kernel
 from envs.lift2_short_shirt import left_ee_body_names, left_gripper_joint_names, right_ee_body_names, right_gripper_joint_names
@@ -14,7 +17,24 @@ class Lift2ClothManip:
     KEYBOARD_MOVE_STEP = 0.01
     KEYBOARD_ROT_STEP = 0.05
 
-    def __init__(self, viewer, env, recorder, fps=60, sim_substeps=24, mode="teleopration", save_image=True):
+    def __init__(
+        self,
+        viewer,
+        env,
+        recorder,
+        fps=60,
+        sim_substeps=24,
+        mode="teleopration",
+        save_image=True,
+        ik_iters=24,
+        cloth_solver_iterations=12,
+        capture_graph=True,
+        use_mujoco_cpu=False,
+        rigid_solver_kwargs=None,
+        cloth_solver_kwargs=None,
+        cloth_solver_backend="vbd",
+        cloth_solver_variant="avbd",
+    ):
         self.name = "lift_cloth_manip"
         self.fps = fps
         self.frame_dt = 1.0 / self.fps
@@ -25,6 +45,12 @@ class Lift2ClothManip:
         self._substep_index = 0
         self.last_step_time = None
         self.fps_window_size = 30
+        self.print_substep_speed = False
+        self.substep_speed_interval = 0.5
+        self._perf_last_report_time = None
+        self._perf_accum_step_time = 0.0
+        self._perf_accum_frames = 0
+        self._perf_accum_substeps = 0
 
         self.mode = mode
         self.is_finished = False
@@ -39,6 +65,13 @@ class Lift2ClothManip:
         self.model = env.model
         self.ik_graph = None
         self.physics_graph = None
+        self.capture_graph_enabled = capture_graph
+        self.use_mujoco_cpu = use_mujoco_cpu
+        self.rigid_solver_kwargs = dict(rigid_solver_kwargs or {})
+        self.cloth_solver_kwargs = dict(cloth_solver_kwargs or {})
+        self.cloth_solver_iterations = int(cloth_solver_iterations)
+        self.cloth_solver_backend = str(cloth_solver_backend).lower()
+        self.cloth_solver_variant = str(cloth_solver_variant).lower()
 
         self._setup_contact_filtering()
         self._init_gpu_buffers()
@@ -97,12 +130,13 @@ class Lift2ClothManip:
         # Variables the IK solver will update
         self.ik_joint_q = wp.array(self.model.joint_q, shape=(1, self.model.joint_coord_count))
         self.ik_joint_qd = wp.array(self.model.joint_qd, shape=(self.model.joint_dof_count))
-        self.ik_iters = 24
+        self.ik_iters = int(ik_iters)
 
         self._init_solvers()
         
         # Capture CUDA graphs for better performance
-        self.capture()
+        if self.capture_graph_enabled:
+            self.capture()
 
     def _setup_contact_filtering(self):
         """Prepare data for dynamic contact filtering.
@@ -415,32 +449,61 @@ class Lift2ClothManip:
         )
 
         # Rigid body solver
-        self.use_mujoco_cpu = False
+        rigid_solver_kwargs = {
+            "njmax": 150000,
+            "solver": "newton",
+            "cone": "elliptic",
+            "use_mujoco_cpu": self.use_mujoco_cpu,
+            "use_mujoco_contacts": False,
+            "contact_stiffness_time_const": self.sim_dt,
+        }
+        rigid_solver_kwargs.update(self.rigid_solver_kwargs)
+        self.use_mujoco_cpu = bool(rigid_solver_kwargs.get("use_mujoco_cpu", self.use_mujoco_cpu))
         self.rigid_solver = newton.solvers.SolverMuJoCo(
             self.model,
-            njmax=150000,
-            # ncon_per_world=150000,
-            solver='newton',
-            cone="elliptic",
-            use_mujoco_cpu=self.use_mujoco_cpu,
-            use_mujoco_contacts=False,
-            contact_stiffness_time_const=self.sim_dt
+            **rigid_solver_kwargs,
         )
 
         # Cloth solver
-        self.model.edge_rest_angle.zero_()
-        # VBD iterations (aligned with cloth solver): 12
-        self.cloth_solver = newton.solvers.SolverVBD(
-            self.model,
-            iterations=12,
-            self_contact_radius=self.env.self_contact_radius,
-            self_contact_margin=self.env.self_contact_margin,
-            handle_self_contact=True,
-            vertex_collision_buffer_pre_alloc=32,
-            edge_collision_buffer_pre_alloc=64,
-            integrate_with_external_rigid_solver=True,
-            collision_detection_interval=-1,
-        )
+        if self.cloth_solver_backend == "style3d":
+            cloth_solver_kwargs = {
+                "iterations": self.cloth_solver_iterations,
+                "linear_iterations": 10,
+            }
+            cloth_solver_kwargs.update(self.cloth_solver_kwargs)
+            self.cloth_solver_iterations = int(cloth_solver_kwargs.get("iterations", self.cloth_solver_iterations))
+            self.cloth_solver = newton.solvers.SolverStyle3D(
+                self.model,
+                **cloth_solver_kwargs,
+            )
+            if hasattr(self.env, "_env"):
+                self.cloth_solver.precompute(self.env._env)
+        else:
+            self.model.edge_rest_angle.zero_()
+            cloth_solver_kwargs = {
+                "iterations": self.cloth_solver_iterations,
+                "self_contact_radius": self.env.self_contact_radius,
+                "self_contact_margin": self.env.self_contact_margin,
+                "handle_self_contact": True,
+                "vertex_collision_buffer_pre_alloc": 32,
+                "edge_collision_buffer_pre_alloc": 64,
+                "integrate_with_external_rigid_solver": True,
+                "collision_detection_interval": -1,
+            }
+            cloth_solver_kwargs.update(self.cloth_solver_kwargs)
+            self.cloth_solver_iterations = int(cloth_solver_kwargs.get("iterations", self.cloth_solver_iterations))
+            if self.cloth_solver_variant == "classic":
+                cloth_solver_cls = SolverVBDClassic
+            elif self.cloth_solver_variant == "avbd":
+                cloth_solver_cls = SolverVBDAVBD
+            else:
+                raise ValueError(
+                    f"Unsupported cloth_solver_variant='{self.cloth_solver_variant}', expected 'avbd' or 'classic'"
+                )
+            self.cloth_solver = cloth_solver_cls(
+                self.model,
+                **cloth_solver_kwargs,
+            )
 
     def _has_gizmo_moved(self, threshold_pos=0.001, threshold_rot=0.1):
         """Check if gizmo has moved significantly since last recorded position."""
@@ -472,17 +535,81 @@ class Lift2ClothManip:
     def capture(self):
         """Capture IK and physics simulation into CUDA graphs for better performance."""
         self.ik_graph = None
-        if wp.get_device().is_cuda and not self.use_mujoco_cpu:
-            # Capture IK simulation
-            with wp.ScopedCapture() as capture:
-                self.ik_simulate()
-            self.ik_graph = capture.graph
-
         self.physics_graph = None
+
+        if not self.capture_graph_enabled:
+            return
+
         if wp.get_device().is_cuda and not self.use_mujoco_cpu:
-            with wp.ScopedCapture() as capture:
-                self.physics_simulate()
-            self.physics_graph = capture.graph
+            try:
+                # Capture IK simulation
+                with wp.ScopedCapture() as capture:
+                    self.ik_simulate()
+                self.ik_graph = capture.graph
+
+                with wp.ScopedCapture() as capture:
+                    self.physics_simulate()
+                self.physics_graph = capture.graph
+            except Exception as exc:
+                self._disable_cuda_graph_capture("capture failed", exc)
+
+    def _disable_cuda_graph_capture(self, reason, exc=None):
+        self.capture_graph_enabled = False
+        self.ik_graph = None
+        self.physics_graph = None
+        message = f"[WARN] CUDA graph disabled: {reason}"
+        if exc is not None:
+            message += f" ({exc})"
+        print(message)
+
+    def launch_ik(self):
+        if self.ik_graph:
+            try:
+                wp.capture_launch(self.ik_graph)
+                return
+            except Exception as exc:
+                self._disable_cuda_graph_capture("IK graph launch failed", exc)
+        self.ik_simulate()
+
+    def launch_physics(self):
+        if self.physics_graph:
+            try:
+                wp.capture_launch(self.physics_graph)
+                return
+            except Exception as exc:
+                self._disable_cuda_graph_capture("physics graph launch failed", exc)
+        self.physics_simulate()
+
+    def sync_targets_to_current_pose(self):
+        state_q_flat = self.state_0.joint_q.reshape((self.model.joint_coord_count,))
+        wp.copy(self.q0_frame_wp, state_q_flat)
+        wp.copy(self.q_target_frame_wp, state_q_flat)
+
+    def set_gripper_targets(self, left_open=1.0, right_open=1.0):
+        self.open_left_gripper = float(left_open)
+        self.open_right_gripper = float(right_open)
+        self.left_gripper_state = self.open_left_gripper
+        self.right_gripper_state = self.open_right_gripper
+        self.gripper_params_wp.assign(
+            np.array(
+                [
+                    self.left_gripper_state,
+                    self.open_left_gripper,
+                    self.right_gripper_state,
+                    self.open_right_gripper,
+                ],
+                dtype=np.float32,
+            )
+        )
+
+    def prepare_benchmark(self, left_open=1.0, right_open=1.0, rebuild_bvh=True):
+        """Prepare a static-control benchmark state without teleoperation input."""
+        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        self.sync_targets_to_current_pose()
+        self.set_gripper_targets(left_open=left_open, right_open=right_open)
+        self._update_gripper_collision_filtering_cpu()
+        if rebuild_bvh:
+            self.cloth_solver.rebuild_bvh(self.state_0)
 
     def _update_gripper_collision_filtering_cpu(self):
         left_opening = float(self.left_gripper_state + 0.005) < float(self.open_left_gripper)
@@ -836,7 +963,11 @@ class Lift2ClothManip:
 
         # Re-capture CUDA graph (state changed, old graph may be stale)
         wp.synchronize()
-        self.capture()
+        if self.capture_graph_enabled:
+            self.capture()
+        else:
+            self.ik_graph = None
+            self.physics_graph = None
 
     def stop_teleopration_device(self):
         self.right_quest_controller.stop()
@@ -852,10 +983,7 @@ class Lift2ClothManip:
         self._push_targets_from_gizmos_queue_no_clamp()
 
         # IK step, update self.ik_joint_q as the target pose
-        if self.ik_graph:
-            wp.capture_launch(self.ik_graph)
-        else:
-            self.ik_simulate()
+        self.launch_ik()
 
         ik_joint_q = self.ik_joint_q.flatten()
         # reply mode: direct assign recorder data
@@ -902,11 +1030,7 @@ class Lift2ClothManip:
         self.cloth_solver.rebuild_bvh(self.state_0)
 
         # Physics step for all substeps (loop is inside physics_simulate for CUDA graph)
-        if self.physics_graph:
-            # print("Launching physics simulation from CUDA graph...")
-            wp.capture_launch(self.physics_graph)
-        else:
-            self.physics_simulate()
+        self.launch_physics()
             
         self.sim_time += self.frame_dt
         self.sim_frame += 1
@@ -917,6 +1041,32 @@ class Lift2ClothManip:
             step_duration = current_time - self.last_step_time
             current_fps = 1.0 / step_duration if step_duration > 0 else 0            
             # Print FPS info (skip frequent printing in GPU-optimized interactive modes for better performance)
+            if self.print_substep_speed and step_duration > 0:
+                self._perf_accum_step_time += step_duration
+                self._perf_accum_frames += 1
+                self._perf_accum_substeps += int(self.sim_substeps)
+
+                if self._perf_last_report_time is None:
+                    self._perf_last_report_time = current_time
+
+                report_due = (current_time - self._perf_last_report_time) >= self.substep_speed_interval
+                if report_due and self._perf_accum_frames > 0 and self._perf_accum_substeps > 0:
+                    mean_frame_ms = (self._perf_accum_step_time / self._perf_accum_frames) * 1000.0
+                    mean_substep_ms = (self._perf_accum_step_time / self._perf_accum_substeps) * 1000.0
+                    substeps_per_sec = self._perf_accum_substeps / self._perf_accum_step_time
+                    sim_seconds_per_second = (self._perf_accum_frames * self.frame_dt) / self._perf_accum_step_time
+                    sys.stdout.write(
+                        "\r"
+                        f"[Perf] frame={mean_frame_ms:7.2f} ms  "
+                        f"substep={mean_substep_ms:7.3f} ms  "
+                        f"substeps/s={substeps_per_sec:7.2f}  "
+                        f"sim_s/s={sim_seconds_per_second:6.3f}"
+                    )
+                    sys.stdout.flush()
+                    self._perf_last_report_time = current_time
+                    self._perf_accum_step_time = 0.0
+                    self._perf_accum_frames = 0
+                    self._perf_accum_substeps = 0
 
         self.last_step_time = current_time
 

@@ -63,6 +63,48 @@ print_sim1_assets_hint() {
     echo "       export SIM1_ASSETS_ROOT=\"$abs\""
 }
 
+run_hf_download() {
+    local repo_id="$1"
+    local repo_type="$2"
+    local local_dir="$3"
+    shift 3
+    local -a include_patterns=("$@")
+
+    if command -v hf >/dev/null 2>&1; then
+        local -a cmd=(hf download "$repo_id" --repo-type "$repo_type" --local-dir "$local_dir")
+        local pattern
+        for pattern in "${include_patterns[@]}"; do
+            cmd+=(--include "$pattern")
+        done
+        "${cmd[@]}"
+        return 0
+    fi
+
+    if python3 -c "import huggingface_hub" >/dev/null 2>&1; then
+        python3 - "$repo_id" "$repo_type" "$local_dir" "${include_patterns[@]}" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+
+repo_id, repo_type, local_dir, *patterns = sys.argv[1:]
+snapshot_download(
+    repo_id=repo_id,
+    repo_type=repo_type,
+    local_dir=local_dir,
+    allow_patterns=patterns if patterns else None,
+)
+print(f"[SIM1] Downloaded {repo_type} repo to: {local_dir}")
+PY
+        return 0
+    fi
+
+    if command -v huggingface-cli >/dev/null 2>&1; then
+        echo "[SIM1] Found deprecated huggingface-cli, but it is no longer usable."
+        echo "       Please install/activate a modern client with: pip install -U huggingface_hub"
+    fi
+
+    return 1
+}
+
 download_asset_repo() {
     local stage="$DEST/.hf_assets_download"
     local -a include_patterns=()
@@ -79,37 +121,15 @@ download_asset_repo() {
     rm -rf "$stage"
     mkdir -p "$stage"
 
-    if command -v huggingface-cli >/dev/null 2>&1; then
-        echo "[SIM1] Using huggingface-cli for ${ASSET_REPO} ..."
-        huggingface-cli download "$ASSET_REPO" --repo-type model --local-dir "$stage" \
-            $(for p in "${include_patterns[@]}"; do printf -- "--include %q " "$p"; done)
-        merge_downloaded_assets "$stage"
-        return 0
-    fi
-
     if command -v hf >/dev/null 2>&1; then
         echo "[SIM1] Using hf download for ${ASSET_REPO} ..."
-        hf download "$ASSET_REPO" --repo-type model --local-dir "$stage" \
-            $(for p in "${include_patterns[@]}"; do printf -- "--include %q " "$p"; done)
-        merge_downloaded_assets "$stage"
-        return 0
+    elif python3 -c "import huggingface_hub" >/dev/null 2>&1; then
+        echo "[SIM1] Using python huggingface_hub for ${ASSET_REPO} ..."
+    elif command -v huggingface-cli >/dev/null 2>&1; then
+        echo "[SIM1] Skipping deprecated huggingface-cli for ${ASSET_REPO} ..."
     fi
 
-    if python3 -c "import huggingface_hub" >/dev/null 2>&1; then
-        echo "[SIM1] Using python huggingface_hub for ${ASSET_REPO} ..."
-        python3 - "$ASSET_REPO" "$stage" "${include_patterns[@]}" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-
-repo_id, local_dir, *patterns = sys.argv[1:]
-snapshot_download(
-    repo_id=repo_id,
-    repo_type="model",
-    local_dir=local_dir,
-    allow_patterns=patterns if patterns else None,
-)
-print(f"[SIM1] Downloaded asset repo to: {local_dir}")
-PY
+    if run_hf_download "$ASSET_REPO" model "$stage" "${include_patterns[@]}"; then
         merge_downloaded_assets "$stage"
         return 0
     fi
@@ -160,33 +180,10 @@ ensure_model_folder() {
     mkdir -p "$stage"
 
     local ok=0
-    if command -v huggingface-cli >/dev/null 2>&1; then
-        if huggingface-cli download "$ASSET_REPO" --repo-type model --include "model/*" --local-dir "$stage"; then
-            ok=1
-        elif huggingface-cli download "$ASSET_REPO" --repo-type model --include "assets/model/*" --local-dir "$stage"; then
-            ok=1
-        fi
-    elif command -v hf >/dev/null 2>&1; then
-        if hf download "$ASSET_REPO" --repo-type model --include "model/*" --local-dir "$stage"; then
-            ok=1
-        elif hf download "$ASSET_REPO" --repo-type model --include "assets/model/*" --local-dir "$stage"; then
-            ok=1
-        fi
-    elif python3 -c "import huggingface_hub" >/dev/null 2>&1; then
-        if python3 - "$ASSET_REPO" "$stage" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-repo_id, local_dir = sys.argv[1:3]
-snapshot_download(
-    repo_id=repo_id,
-    repo_type="model",
-    local_dir=local_dir,
-    allow_patterns=["model/*", "assets/model/*"],
-)
-PY
-        then
-            ok=1
-        fi
+    if run_hf_download "$ASSET_REPO" model "$stage" "model/*"; then
+        ok=1
+    elif run_hf_download "$ASSET_REPO" model "$stage" "assets/model/*"; then
+        ok=1
     fi
 
     if [[ "$ok" -eq 1 ]]; then
@@ -254,8 +251,15 @@ download_dataset_subset_git() {
     trap 'rm -rf "$tmp_dir"' RETURN
 
     echo "[SIM1] Cloning dataset repo (sparse): ${repo_url}"
-    git clone --depth 1 --filter=blob:none --sparse "$repo_url" "$tmp_dir/repo"
-    git -C "$tmp_dir/repo" sparse-checkout set "$DATASET_SUBDIR"
+    if ! GIT_TERMINAL_PROMPT=0 git clone --depth 1 --filter=blob:none --sparse "$repo_url" "$tmp_dir/repo"; then
+        echo "[ERROR] Non-interactive git clone failed for ${repo_url}"
+        echo "        If the dataset repo requires authentication, prefer:"
+        echo "        hf auth login"
+        echo "        If you need git-based fallback too, re-login with:"
+        echo "        hf auth login --add-to-git-credential"
+        return 1
+    fi
+    GIT_TERMINAL_PROMPT=0 git -C "$tmp_dir/repo" sparse-checkout set "$DATASET_SUBDIR"
 
     # Dataset files are stored with Git LFS; without LFS we only get pointer text files.
     if command -v git-lfs >/dev/null 2>&1 || git -C "$tmp_dir/repo" lfs version >/dev/null 2>&1; then
@@ -279,34 +283,15 @@ download_dataset_subset_hf() {
     rm -rf "$stage"
     mkdir -p "$stage"
 
-    if command -v huggingface-cli >/dev/null 2>&1; then
-        echo "[SIM1] Using huggingface-cli for dataset subset ${DATASET_REPO}/${DATASET_SUBDIR} ..."
-        huggingface-cli download "$DATASET_REPO" \
-            --repo-type dataset \
-            --include "${DATASET_SUBDIR}/*" \
-            --local-dir "$stage"
-    elif command -v hf >/dev/null 2>&1; then
+    if command -v hf >/dev/null 2>&1; then
         echo "[SIM1] Using hf download for dataset subset ${DATASET_REPO}/${DATASET_SUBDIR} ..."
-        hf download "$DATASET_REPO" \
-            --repo-type dataset \
-            --include "${DATASET_SUBDIR}/*" \
-            --local-dir "$stage"
     elif python3 -c "import huggingface_hub" >/dev/null 2>&1; then
         echo "[SIM1] Using python huggingface_hub for dataset subset ${DATASET_REPO}/${DATASET_SUBDIR} ..."
-        python3 - "$DATASET_REPO" "$DATASET_SUBDIR" "$stage" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
+    elif command -v huggingface-cli >/dev/null 2>&1; then
+        echo "[SIM1] Skipping deprecated huggingface-cli for dataset subset ${DATASET_REPO}/${DATASET_SUBDIR} ..."
+    fi
 
-repo_id, subset, local_dir = sys.argv[1:4]
-snapshot_download(
-    repo_id=repo_id,
-    repo_type="dataset",
-    local_dir=local_dir,
-    allow_patterns=[f"{subset}/*"],
-)
-print(f"[SIM1] Downloaded dataset subset to: {local_dir}")
-PY
-    else
+    if ! run_hf_download "$DATASET_REPO" dataset "$stage" "${DATASET_SUBDIR}/*"; then
         rm -rf "$stage"
         return 1
     fi
@@ -408,7 +393,7 @@ echo "[SIM1] Asset repo   : $ASSET_REPO"
 echo "[SIM1] Dataset repo : $DATASET_REPO (only folder: $DATASET_SUBDIR)"
 
 if ! download_asset_repo; then
-    echo "[ERROR] No Hugging Face downloader found (hf, huggingface-cli, or huggingface_hub)."
+    echo "[ERROR] No working Hugging Face downloader found (hf or huggingface_hub)."
     echo "  Install with:  pip install -U huggingface_hub"
     echo "  Login with:    hf auth login"
     echo "  Then re-run:   bash download_assets.sh"
